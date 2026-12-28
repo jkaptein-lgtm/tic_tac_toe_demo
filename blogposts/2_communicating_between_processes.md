@@ -10,11 +10,14 @@ We implementeren:
 
 We beginnen met het bouwen van een GenServer rond de `Game` module. Een GenServer is een Elixir-proces dat gebruikt kan worden om bijvoorbeeld staat op te slaan. In dit geval zouden we dat ook in het LiveView-proces kunnen doen, zoals we dat ook deden bij de lokale versie. Het voordeel van het gebruik van een apart GenServer-proces is dat we 2 duidelijke rollen hebben: 1 server waar het spel op draait, en 2 spelers die hun beurten spelen. Ook is het verbinden met deze GenServer makkelijker dan wanneer we 2 willekeurige LiveView processen zouden moeten koppelen.
 
+
 Een GenServer werkt op basis van Erlangs `messages`. We gaan dus berichten sturen van en naar de server. GenServer is een `behaviour` met de volgende functies die helpen bij het verwerken van berichten:
 
 - `init`, die de server initialiseert als die opstart
 - `handle_call`, voor berichten waarop degene die het aanroept direct een antwoord verwacht (synchroon)
 - `handle_cast`, voor berichten waarop niet direct een antwoord wordt verwacht. (asynchroon)
+- `handle_info`, voor 'gewone', niet `GenServer`-gerelateerde berichten
+
 
 We beginnen met het toevoegen van de module, met daarin de init functie. In de init functie maken we de data aan die we bij gaan houden:
 
@@ -78,22 +81,24 @@ Als je met een GenServer werkt, is het vaak makkelijk om voor ieder bericht ook 
 
 
   defp pid_to_symbol(players, pid) do
-    if hd(players) == pid, do: :x, else: :o
+    case players do
+      [^pid | _] -> {:ok, :x}
+      [_, ^pid] -> {:ok, :o}
+      _ -> {:error, :not_playing}
+    end
   end
 
 
   def handle_call(:join, {pid, _}, state) do
     case state.players do
-      [x_pid] ->
-        state = %{state | players: [x_pid, pid]}
-        {:reply, {:ok, %{status: :waiting, my_symbol: pid_to_symbol(state.players, pid)}}, state}
-
-      [] ->
-        state = %{state | players: [pid]}
-        {:reply, {:ok, %{status: :waiting, my_symbol: pid_to_symbol(state.players, pid)}}, state}
-
-      _ ->
+      [_, _] ->
         {:reply, {:error, :game_full}, state}
+
+      players ->
+        state = %{state | players: players ++ [pid]}
+
+        {:ok, symbol} = pid_to_symbol(state.players, pid)
+        {:reply, {:ok, %{status: :waiting, my_symbol: symbol}}, state}
     end
   end
 ```
@@ -191,16 +196,19 @@ We maken een nieuwe functie om aan de spelers door te geven dat de andere speler
 
     state
   end
+
+  defp activate_players(state), do: state
 ```
 
-We roepen deze functie aan zodra de tweede speler zich aan het spel heeft toegevoegd:
+We roepen deze functie aan zodra een speler zich aan het spel heeft toegevoegd; door de pattern matching wordt alleen bij de tweede speler een bericht verstuurd.
 
 ```diff
  def handle_call(:join, {pid, _}, state) do
    case state.players do
-   [x_pid] ->
-+    state = %{state | players: [x_pid, pid]} |> activate_players()
--    state = %{state | players: [x_pid, pid]}
+   ....
+   players ->
++    state = %{state | players: players ++ [pid]} |> activate_players()
+-    state = %{state | players: players ++ [pid]}
 ```
 
 Voordat we hier iets van merken, moeten we in de LiveView-client bepalen hoe we op het bericht reageren:
@@ -232,7 +240,7 @@ Vervolgens passen we ook de logica aan die bepaalt of een veld aan te klikken is
 
 Omdat we nog niets hebben gedaan met het verbreken van de verbinding met de server, moet je de server voor nu opnieuw opstarten met `ctrl+c, a, mix phx.server`. Doe dit en open `localhost:4000` opnieuw in twee tabbladen: zodra je in beide tabbladen verbonden bent, zie je in het ene de status "It's your turn!" en in het andere de status "The other player is thinking".
 
-Om de beurten goed te verwerken, passen we de event handler voor het "choose" event aan. In plaats van direct de Game module aan te roepen, roepen we de GameServer aan. Zoals je ziet blijft de structuur vrijwel hetzelfde, maar we moeten wel rekening houden met de extra foutmelding die kan ontstaan doordat de gebruiker op het verkeerde moment een keuze maakt.
+Om de beurten goed te verwerken, passen we de event handler voor het "choose" event aan. In plaats van direct de Game module aan te roepen, roepen we de GameServer aan. Zoals je ziet blijft de structuur vrijwel hetzelfde, maar we moeten wel rekening houden met twee extra foutmeldingen: de gebruiker kan een keuze maken terwijl de ander aan de beurt is, of helemaal niet meedoen aan het spel.
 
 ```diff
  @impl true
@@ -246,8 +254,9 @@ Om de beurten goed te verwerken, passen we de event handler voor het "choose" ev
 +        {:error, error} ->
 +          message =
 +            case error do
-+              :already_token -> "That location is already taken!"
++              :already_taken -> "That location is already taken!"
 +              :not_your_turn -> "It's not your turn!"
++              :not_playing -> "You are not playing in this game"
 +            end
 +
 +          socket |> put_flash(:error, message)
@@ -270,23 +279,23 @@ We moeten dit bericht natuurlijk ook goed verwerken in de server. We maken daarb
   end
   ...
   def handle_call({:choose, position}, {pid, _}, state) do
-    player_symbol = pid_to_symbol(state.players, pid)
     active_player = Game.active_player(state.board)
 
-    if player_symbol != active_player do
-      {:reply, {:error, :not_your_turn}, state}
-    else
+    with {:ok, symbol} <- pid_to_symbol(state.players, pid),
+         true <- active_player == symbol || {:error, :not_your_turn} do
       case Game.choose(state.board, position) do
         {:ok, board} ->
           state = state |> Map.put(:board, board) |> Map.put(:status, :other_turn)
 
-          activate_players(state)
+          state = activate_players(state)
 
           {:reply, {:ok, state}, state}
 
         :error ->
-          {:reply, {:error, :already_token}, state}
+          {:reply, {:error, :already_taken}, state}
       end
+    else
+      error -> {:reply, error, state}
     end
   end
 ```
@@ -322,7 +331,7 @@ Waar we eerst direct de beurt doorgaven, moeten we nu kijken of we een winnaar h
 ```diff
  def handle_call({:choose, position}, {pid, _}, state) do
  ...
--          activate_players(state)
+-          state = activate_players(state)
 +          state =
 +            case Game.result(board) do
 +              nil -> activate_players(state)
@@ -334,7 +343,8 @@ Waar we eerst direct de beurt doorgaven, moeten we nu kijken of we een winnaar h
 
 Omdat we eerder alle status-berichten al hadden ingevoerd, werkt het spel nu van begin tot eind!
 
-Er is nog één knop die niet werkt: de "Restart"-knop roept nog direct de `Game` module aan. We maken hiervoor een nieuwe functie aan in de GameServer, met twee functiedefinities: als we precies 2 spelers hebben, kunnen we de reset uitvoeren. Anders doen we niets.
+
+Er is nog één knop die niet werkt: de "Restart"-knop roept nog direct de `Game` module aan. We maken hiervoor een nieuwe functie aan in de GameServer, die het bord leeg maakt, en de spelers een ander symbool toewijst.
 
 ```elixir
   def restart() do
@@ -342,19 +352,14 @@ Er is nog één knop die niet werkt: de "Restart"-knop roept nog direct de `Game
   end
 
   @impl true
-  def handle_cast(:restart, %{players: [_, _]} = state) do
+  def handle_cast(:restart, state) do
     state =
-      state
+      %{state | players: Enum.reverse(state.players)}
       |> Map.put(:board, Game.empty_board())
       |> activate_players()
 
     {:noreply, state}
   end
-
-  def handle_cast(:restart, state) do
-    {:noreply, state}
-  end
-
 ```
 
 Vervolgens kunnen we vanuit de LiveView het nieuwe bericht sturen:
@@ -371,44 +376,52 @@ Vervolgens kunnen we vanuit de LiveView het nieuwe bericht sturen:
 
 We hebben al een paar keer gemerkt dat zoals het nu staat, 2 gebruikers altijd hun plekje in het spel in bezit houden. Dat is natuurlijk niet de bedoeling. Als iemand de pagina sluit, willen we dat de verbinding wordt verbroken, en iemand anders het plekje in kan nemen.
 
-LiveView heeft de `terminate` functie, die automatisch wordt aangeroepen als de verbinding met de pagina verbroken wordt. In de server voegen we een nieuw bericht `:disconnect` toe, waarbij we de speler die het bericht verstuurde uit de lijst spelers halen. De andere speler sturen we een bericht om aan te geven dat hij of zij op een nieuw spel wacht:
+De functie `Process.monitor/1` helpt ons om andere processen in de gaten te houden; als je de functie hebt aangeroepen, krijg je bij het sluiten van het proces een bericht door: `{:DOWN, ref, :process, object, reason}`. Voor ons zijn vooral `:DOWN` en `object` relevant: `:DOWN` geeft aan dat het proces afgesloten wordt, en `object` bevat de PID (of de naam, als je op naam monitort) van het proces. Binnen een GenServer maken we gebruik van handle_info om berichten af te handelen.
 
-```elixir
+In dit geval monitoren we de twee LiveView processen. Deze worden afgesloten zodra de gebruiker de pagina sluit.
 
-def disconnect() do
-  GenServer.cast(__MODULE__, {:disconnect, self()})
-end
+Bij het succesvol joinen van een game roepen we `Process.monitor/1` aan:
 
-def handle_cast({:disconnect, pid}, state) do
-  state =
-    state
-    |> Map.merge(%{
-      players: state.players |> Enum.reject(fn player_pid -> player_pid == pid end),
-      board: Game.empty_board()
-    })
+```diff
+   def handle_call(:join, {pid, _}, state) do
+     case state.players do
+       ...
+       players ->
+         state = %{state | players: players ++ [pid]} |> activate_players()
++
++        Process.monitor(pid)
 
-  state.players
-  |> Enum.each(fn player ->
-    send(
-      player,
-      {:new_game,
-        %{status: :waiting, board: state.board, my_symbol: pid_to_symbol(state.players, player)}}
-    )
-  end)
-
-  {:noreply, state}
-end
+         {:ok, symbol} = pid_to_symbol(state.players, pid)
+         {:reply, {:ok, %{status: :waiting, my_symbol: symbol}}, state}
+    end
+  end
 ```
 
-In de LiveView roepen we deze functie aan in de `terminate` callback, en verwerken we het `:new_game` bericht dat de overgebleven speler ontvangt:
+Vervolgens handelen we het `:DOWN` bericht af door de betreffende speler uit het spel te verwijderen, en het bord leeg te maken. We sturen de andere speler een berichtje dat ze weer moeten wachten op een nieuwe speler:
 
 ```elixir
-@impl true
-def terminate(_, _) do
-  GameServer.disconnect()
-end
+  @impl true
+  def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
+    state =
+      state
+      |> Map.merge(%{
+        players: state.players |> Enum.reject(fn player_pid -> player_pid == pid end),
+        board: Game.empty_board()
+      })
 
-@impl true
+    state.players
+    |> Enum.each(fn player ->
+      {:ok, symbol} = pid_to_symbol(state.players, player)
+      send(player, {:new_game, %{status: :waiting, board: state.board, my_symbol: symbol}})
+    end)
+
+    {:noreply, state}
+  end
+```
+
+In de LiveView verwerken we het `:new_game` bericht dat de overgebleven speler ontvangt:
+
+```elixir
 def handle_info({:new_game, %{status: status, board: board, my_symbol: symbol}}, socket) do
   socket =
     socket
@@ -420,9 +433,17 @@ def handle_info({:new_game, %{status: status, board: board, my_symbol: symbol}},
 end
 ```
 
+:::note
+LiveView heeft ook een `terminate` functie, die automatisch wordt aangeroepen als de verbinding met de pagina verbroken wordt om dingen in op te ruimen. Afhandeling via monitoring heeft hier een paar voordelen:
+
+* Het is iets betrouwbaarder: je bent er niet afhankelijk van of LiveView dingen goed afhandelt
+* Het zorgt voor simpelere, leesbaardere code
+* Het blijft ook werken als we later andere clients toevoegen, bijvoorbeeld als we het spel ook via een API zouden willen kunnen spelen
+:::
+
 Probeer het uit: open `localhost:4000` in twee tabbladen, en sluit vervolgens een van de twee. Het andere tabblad komt weer in de status "Waiting for other player".
 
-We hebben nu een volledig werkende versie van boter, kaas en eieren die door twee spelers op verschillende devices gespeeld kan worden. Zoals je hebt gemerkt is het in Elixir heel makkelijk om staat te delen tussen verschillende processen met behulp van de `GenServer` behaviour. 
+We hebben nu een volledig werkende versie van boter, kaas en eieren die door twee spelers op verschillende devices gespeeld kan worden. Zoals je hebt gemerkt is het in Elixir heel makkelijk om staat te delen tussen verschillende processen met behulp van de `GenServer` behaviour.
 
 Je kunt berichten asynchroon sturen met `cast`, en synchroon met `call`. Naast de functies die berichten verwerken, schrijf je vaak ook een setje functies waarmee je die berichten stuurt. Berichten hoeven niet alleen van de `GenServer` naar de client toe te gaan; in Elixir kunnen alle processen berichten sturen en ontvangen, waardoor onze LiveView clients continu door de server op de hoogte gebracht konden worden van updates.
 

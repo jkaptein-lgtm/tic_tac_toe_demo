@@ -20,21 +20,20 @@ defmodule TicTacToe.GameServer do
     GenServer.start_link(__MODULE__, :ok, opts)
   end
 
-  def disconnect() do
-    GenServer.cast(__MODULE__, {:disconnect, self()})
-  end
-
   @impl true
   def init(_) do
     {:ok, %{players: [], board: [nil, nil, nil, nil, nil, nil, nil, nil, nil]}}
   end
 
   defp pid_to_symbol(players, pid) do
-    if hd(players) == pid, do: :x, else: :o
+    case players do
+      [^pid | _] -> {:ok, :x}
+      [_, ^pid] -> {:ok, :o}
+      _ -> {:error, :not_playing}
+    end
   end
 
   defp activate_players(%{players: [x_pid, o_pid], board: board} = state) do
-
     {active, waiting} =
       case Game.active_player(board) do
         :x -> {x_pid, o_pid}
@@ -46,6 +45,8 @@ defmodule TicTacToe.GameServer do
 
     state
   end
+
+  defp activate_players(state), do: state
 
   defp announce_result(%{players: [x_pid, o_pid]} = state, result) do
     case result do
@@ -69,12 +70,10 @@ defmodule TicTacToe.GameServer do
 
   @impl true
   def handle_call({:choose, position}, {pid, _}, state) do
-    player_symbol = pid_to_symbol(state.players, pid)
     active_player = Game.active_player(state.board)
 
-    if player_symbol != active_player do
-      {:reply, {:error, :not_your_turn}, state}
-    else
+    with {:ok, symbol} <- pid_to_symbol(state.players, pid),
+         true <- active_player == symbol || {:error, :not_your_turn} do
       case Game.choose(state.board, position) do
         {:ok, board} ->
           state = state |> Map.put(:board, board) |> Map.put(:status, :other_turn)
@@ -88,27 +87,30 @@ defmodule TicTacToe.GameServer do
           {:reply, {:ok, state}, state}
 
         :error ->
-          {:reply, {:error, :already_token}, state}
+          {:reply, {:error, :already_taken}, state}
       end
+    else
+      error -> {:reply, error, state}
     end
   end
 
   def handle_call(:join, {pid, _}, state) do
     case state.players do
-      [x_pid] ->
-        state = %{state | players: [x_pid, pid]} |> activate_players()
-        {:reply, {:ok, %{status: :waiting, my_symbol: pid_to_symbol(state.players, pid)}}, state}
-
-      [] ->
-        state = %{state | players: [pid]}
-        {:reply, {:ok, %{status: :waiting, my_symbol: pid_to_symbol(state.players, pid)}}, state}
-
-      _ ->
+      [_, _] ->
         {:reply, {:error, :game_full}, state}
+
+      players ->
+        state = %{state | players: players ++ [pid]} |> activate_players()
+
+        Process.monitor(pid)
+
+        {:ok, symbol} = pid_to_symbol(state.players, pid)
+        {:reply, {:ok, %{status: :waiting, my_symbol: symbol}}, state}
     end
   end
 
-  def handle_cast({:disconnect, pid}, state) do
+  @impl true
+  def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
     state =
       state
       |> Map.merge(%{
@@ -118,27 +120,20 @@ defmodule TicTacToe.GameServer do
 
     state.players
     |> Enum.each(fn player ->
-      send(
-        player,
-        {:new_game,
-         %{status: :waiting, board: state.board, my_symbol: pid_to_symbol(state.players, player)}}
-      )
+      {:ok, symbol} = pid_to_symbol(state.players, player)
+      send(player, {:new_game, %{status: :waiting, board: state.board, my_symbol: symbol}})
     end)
 
     {:noreply, state}
   end
 
   @impl true
-  def handle_cast(:restart, %{players: [_, _]} = state) do
+  def handle_cast(:restart, state) do
     state =
-      state
+      %{state | players: Enum.reverse(state.players)}
       |> Map.put(:board, Game.empty_board())
       |> activate_players()
 
-    {:noreply, state}
-  end
-
-  def handle_cast(:restart, state) do
     {:noreply, state}
   end
 end

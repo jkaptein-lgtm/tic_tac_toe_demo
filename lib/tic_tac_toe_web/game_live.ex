@@ -34,11 +34,6 @@ defmodule TicTacToeWeb.GameLive do
   end
 
   @impl true
-  def terminate(_, _) do
-    GameServer.disconnect()
-  end
-
-  @impl true
   def handle_info({:progress, %{status: status, board: board}}, socket) do
     socket =
       socket
@@ -69,6 +64,7 @@ defmodule TicTacToeWeb.GameLive do
             case error do
               :already_taken -> "That location is already taken"
               :not_your_turn -> "It's not your turn!"
+              :not_playing -> "You are not playing in this game"
             end
 
           socket |> put_flash(:error, message)
